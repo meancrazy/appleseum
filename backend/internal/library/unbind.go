@@ -44,15 +44,16 @@ func (s *Service) Unbind(ctx context.Context, scope db.Scope, mine bool, id stri
 	if err != nil || !info.Mode().IsRegular() {
 		return wire.PackageDetails{}, fault.MissingPackage
 	}
-	inspected, err := ipa.InspectDetails(path)
+	bi, err := s.InspectBlob(row.BlobSha256, path)
 	if err != nil {
 		return wire.PackageDetails{}, fault.InvalidIpa
 	}
+	inspected := bi.Details
 	if len(inspected.Sinfs) == 0 && inspected.MetadataPrivacy == ipa.MetadataAccount {
 		updated, err := s.repackCow(ctx, row, path, ipa.RepackOptions{
 			CleanMetadata: true,
 			NormalizeZip:  true,
-		}, nil)
+		}, nil, inspected, bi.Verify, bi.VerifyFull)
 		if err != nil {
 			return wire.PackageDetails{}, err
 		}
@@ -70,7 +71,7 @@ func (s *Service) Unbind(ctx context.Context, scope db.Scope, mine bool, id stri
 			updated := row
 			if inspected.NeedsZipNormalization {
 				var err error
-				updated, err = s.repackCow(ctx, row, path, ipa.RepackOptions{NormalizeZip: true}, nil)
+				updated, err = s.repackCow(ctx, row, path, ipa.RepackOptions{NormalizeZip: true}, nil, inspected, bi.Verify, bi.VerifyFull)
 				if err != nil {
 					return wire.PackageDetails{}, err
 				}
@@ -95,7 +96,7 @@ func (s *Service) Unbind(ctx context.Context, scope db.Scope, mine bool, id stri
 		return wire.PackageDetails{}, fault.DrmKeyMissing
 	}
 
-	manifestBytes, origSinfs, err := extractUnbindRecipes(path, inspected, auth)
+	manifestBytes, origSinfs, verifiedStatus, err := extractUnbindRecipes(path, inspected, auth)
 	if err != nil {
 		return wire.PackageDetails{}, err
 	}
@@ -106,7 +107,7 @@ func (s *Service) Unbind(ctx context.Context, scope db.Scope, mine bool, id stri
 		CleanMetadata:    true,
 		PortableManifest: manifestBytes,
 		NormalizeZip:     true,
-	}, origSinfs)
+	}, origSinfs, inspected, verifiedStatus, true)
 	if err != nil {
 		return wire.PackageDetails{}, err
 	}
@@ -117,7 +118,7 @@ func (s *Service) Unbind(ctx context.Context, scope db.Scope, mine bool, id stri
 	return s.attachPackageVersions(ctx, scope, mine, row.Id, details)
 }
 
-func extractUnbindRecipes(path string, inspected ipa.Details, auth DetailsAuth) ([]byte, map[string][]byte, error) {
+func extractUnbindRecipes(path string, inspected ipa.Details, auth DetailsAuth) ([]byte, map[string][]byte, ipa.FairPlayVerifyStatus, error) {
 	recipes := make([]ipa.PortableSinfRecipe, 0, len(inspected.Sinfs))
 	defer func() {
 		for i := range recipes {
@@ -127,36 +128,40 @@ func extractUnbindRecipes(path string, inspected ipa.Details, auth DetailsAuth) 
 		}
 	}()
 	origSinfs := make(map[string][]byte, len(inspected.Sinfs))
+	aggregateVerify := ipa.FairPlayVerifyNone
 
 	for _, item := range inspected.Sinfs {
 		userVal, parseErr := strconv.ParseUint(item.UserHex, 16, 32)
 		if parseErr != nil {
-			return nil, nil, fault.InvalidIpa
+			return nil, nil, ipa.FairPlayVerifyNone, fault.InvalidIpa
 		}
 		keyId := uint32(item.KeyId)
 		modelKey, ok := auth.LookupKey(uint32(userVal), keyId)
 		if !ok {
 			if auth.LookupErr != nil {
 				if lookupErr := auth.LookupErr(); lookupErr != nil {
-					return nil, nil, lookupErr
+					return nil, nil, ipa.FairPlayVerifyNone, lookupErr
 				}
 			}
-			return nil, nil, fault.DrmKeyMissing
+			return nil, nil, ipa.FairPlayVerifyNone, fault.DrmKeyMissing
 		}
 		recipe, matched, extractErr := applekit.ExtractSinfRecipe(item.Raw, uint32(userVal), keyId, modelKey)
 		clear(modelKey[:])
 		if extractErr != nil {
 			recipe.Clear()
-			return nil, nil, fault.InvalidIpa
+			return nil, nil, ipa.FairPlayVerifyNone, fault.InvalidIpa
 		}
 		if !matched {
 			recipe.Clear()
-			return nil, nil, fault.DrmKeyMissing
+			return nil, nil, ipa.FairPlayVerifyNone, fault.DrmKeyMissing
 		}
 		verifyStatus := inspected.VerifyFairPlayKey(path, item.Path, recipe.InnerKey)
 		if verifyStatus == ipa.FairPlayVerifyMismatch || verifyStatus == ipa.FairPlayVerifyUnavailable {
 			recipe.Clear()
-			return nil, nil, fault.InvalidIpa
+			return nil, nil, ipa.FairPlayVerifyNone, fault.InvalidIpa
+		}
+		if verifyStatus == ipa.FairPlayVerifyUnverifiableLegacy || aggregateVerify == ipa.FairPlayVerifyNone {
+			aggregateVerify = verifyStatus
 		}
 		recipes = append(recipes, ipa.PortableSinfRecipe{
 			SinfPath:  item.Path,
@@ -170,12 +175,12 @@ func extractUnbindRecipes(path string, inspected ipa.Details, auth DetailsAuth) 
 
 	manifestBytes, err := ipa.EncodePortableManifest(recipes)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, ipa.FairPlayVerifyNone, err
 	}
-	return manifestBytes, origSinfs, nil
+	return manifestBytes, origSinfs, aggregateVerify, nil
 }
 
-func (s *Service) repackCow(ctx context.Context, row db.PackageDetailRow, path string, opts ipa.RepackOptions, origSinfs map[string][]byte) (db.PackageDetailRow, error) {
+func (s *Service) repackCow(ctx context.Context, row db.PackageDetailRow, path string, opts ipa.RepackOptions, origSinfs map[string][]byte, baseInspected ipa.Details, baseVerify ipa.FairPlayVerifyStatus, baseVerifyFull bool) (db.PackageDetailRow, error) {
 	tmpFile, err := os.CreateTemp(filepath.Dir(path), row.Id+".unbind-*.tmp")
 	if err != nil {
 		return row, err
@@ -188,25 +193,46 @@ func (s *Service) repackCow(ctx context.Context, row db.PackageDetailRow, path s
 		}
 	}()
 
-	changed, err := ipa.RepackIpa(ctx, path, tmpPath, opts)
+	repacked, err := ipa.RepackIpaWithHash(ctx, path, tmpPath, opts)
 	if err != nil {
 		return row, err
 	}
-	if !changed && row.BlobSha256 != "" {
+	if !repacked.Changed && row.BlobSha256 != "" {
 		return row, nil
 	}
-	newSha256, newSize, err := HashFile(tmpPath)
-	if err != nil {
-		return row, err
+	newSha256, newSize := repacked.Sha256, repacked.Size
+	if newSha256 == "" {
+		newSha256, newSize, err = HashFile(tmpPath)
+		if err != nil {
+			return row, err
+		}
 	}
-	newInspected, trusted, inspErr := s.InspectTrustedPortable(tmpPath)
-	if inspErr != nil {
-		return row, fault.InvalidIpa
+	var newInspected ipa.Details
+	var newVerify ipa.FairPlayVerifyStatus
+	var verifyFull, trusted bool
+	if s.InspectPortable != nil {
+		var inspErr error
+		newInspected, newVerify, trusted, inspErr = s.InspectDownloadPortable(tmpPath, false)
+		if inspErr != nil {
+			return row, fault.InvalidIpa
+		}
+		verifyFull = newVerify != ipa.FairPlayVerifyNone
+	} else {
+		newInspected = applyRepackToDetails(baseInspected, opts)
+		newVerify, verifyFull = baseVerify, baseVerifyFull
+		if !verifyFull && row.Source != wire.PackageSourceImport && newInspected.CodeSign.CryptId != 0 && newInspected.PortableManifest == ipa.PortableValid {
+			newVerify = newInspected.VerifyPortableRecipes(tmpPath)
+			verifyFull = true
+		}
+		trusted = IsTrustedPortable(newInspected, newVerify)
 	}
 	cacheTrusted := trusted && row.Source != wire.PackageSourceImport
+	oldBlob := row.BlobSha256
 	if err := s.db.ReplacePackageBlob(ctx, row.Id, tmpPath, newSha256, newSize, newInspected.CodeSign.CdHash, &cacheTrusted, origSinfs); err != nil {
 		return row, err
 	}
+	s.evictInspectCache(oldBlob)
+	s.CacheInspection(newSha256, s.db.PackageFilePath(row.Id, newSha256), newInspected, newVerify, verifyFull)
 	tmpPath = ""
 	row.BlobSha256 = newSha256
 	row.Size = newSize

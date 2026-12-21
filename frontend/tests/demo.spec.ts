@@ -118,7 +118,7 @@ for (const width of [390, 1_365]) {
       await selected.click()
       await startDemoHosting(page, russian)
       const dialog = page.getByRole('dialog', {
-        name: russian ? 'Приложения готовы к установке' : 'Your apps are ready to install',
+        name: russian ? 'Приложения готовы' : 'Apps are ready',
         exact: true,
       })
       await expect(dialog).toBeVisible()

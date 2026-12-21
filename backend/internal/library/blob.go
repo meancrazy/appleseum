@@ -54,15 +54,18 @@ func IsTrustedPortable(inspected ipa.Details, verify ipa.FairPlayVerifyStatus) b
 	return inspected.PortableManifest == ipa.PortableValid && verify == ipa.FairPlayVerifyVerified
 }
 
-// InspectTrustedPortable inspects path and checks whether it qualifies as a trusted portable cache blob.
-func InspectTrustedPortable(path string) (ipa.Details, bool, error) {
+func inspectTrustedPortable(path string, mainOnly bool) (ipa.Details, ipa.FairPlayVerifyStatus, bool, error) {
 	inspected, err := ipa.InspectDetails(path)
 	if err != nil {
-		return ipa.Details{}, false, err
+		return ipa.Details{}, ipa.FairPlayVerifyNone, false, err
 	}
 	verify := ipa.FairPlayVerifyNone
 	if inspected.CodeSign.CryptId != 0 && inspected.PortableManifest == ipa.PortableValid {
-		verify = inspected.VerifyPortableRecipes(path)
+		if mainOnly {
+			verify = inspected.VerifyMainPortableRecipe(path)
+		} else {
+			verify = inspected.VerifyPortableRecipes(path)
+		}
 	}
-	return inspected, IsTrustedPortable(inspected, verify), nil
+	return inspected, verify, IsTrustedPortable(inspected, verify), nil
 }

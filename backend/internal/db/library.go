@@ -94,8 +94,8 @@ func (d *Db) Library(ctx context.Context, scope Scope, q Query) (wire.LibraryPag
 		return []any{&item.Id, &item.AppId, &item.Name, &item.BundleName, &item.Version, &item.MinimumOs, &item.ReleasedAt, &item.VersionCount,
 			&item.Size, &item.CreatedAt, &item.Status, &item.Received, &item.Total, &item.Speed, &item.Error, &item.Icon, &item.CanManage, &item.Source, &item.SourceStore, &item.Bundle, &item.ProductId}, &item.Cursor
 	})
+	d.progressMu.Lock()
 	d.terminalMu.Lock()
-	defer d.terminalMu.Unlock()
 	for i := range page.Items {
 		item := &page.Items[i]
 		if end, ok := d.terminal[item.Id]; ok {
@@ -103,8 +103,22 @@ func (d *Db) Library(ctx context.Context, scope Scope, q Query) (wire.LibraryPag
 			if item.Status == wire.Canceling || item.Status == wire.Canceled {
 				item.Status, item.Error = wire.Canceled, ""
 			}
+			continue
+		}
+		if item.Status == wire.Queued || item.Status == wire.Downloading || item.Status == wire.Preparing {
+			if live, ok := d.progress[item.Id]; ok {
+				item.Status = live.Status
+				item.Received = live.Received
+				if live.Total > 0 {
+					item.Total = live.Total
+					item.Size = live.Total
+				}
+				item.Speed = live.Speed
+			}
 		}
 	}
+	d.terminalMu.Unlock()
+	d.progressMu.Unlock()
 	return page, err
 }
 

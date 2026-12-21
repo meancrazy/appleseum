@@ -113,6 +113,38 @@ func OpenZipOverlay(ipaPath string, removeNames []string, addEntries []OverlayEn
 	}, nil
 }
 
+// isTailZipEntry reports whether entryName has the largest local header offset in ipaPath,
+// reading only the Central Directory in one pass instead of calling DataOffset per entry.
+func isTailZipEntry(ipaPath, entryName string) (bool, error) {
+	file, err := os.Open(ipaPath)
+	if err != nil {
+		return false, err
+	}
+	defer file.Close()
+
+	stat, err := file.Stat()
+	if err != nil {
+		return false, err
+	}
+	idx, err := readZipIndex(file, stat.Size(), stat.ModTime())
+	if err != nil {
+		return false, err
+	}
+	var maxOff int64 = -1
+	var targetOff int64 = -1
+	found := false
+	for _, entry := range idx.entries {
+		if entry.localOffset > maxOff {
+			maxOff = entry.localOffset
+		}
+		if entry.name == entryName {
+			targetOff = entry.localOffset
+			found = true
+		}
+	}
+	return found && targetOff == maxOff, nil
+}
+
 // OpenSinfOverlay returns a zero-copy virtual IPA archive that hides AppleseumManifest.json
 // and exposes the supplied synthesized .sinf entries at the ZIP tail.
 func OpenSinfOverlay(ipaPath string, sinfs map[string][]byte) (*ZipOverlay, error) {

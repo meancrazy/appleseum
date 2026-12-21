@@ -2,9 +2,13 @@ package storekit
 
 import (
 	"archive/zip"
+	"bufio"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"maps"
 	"os"
@@ -17,16 +21,17 @@ import (
 )
 
 const (
-	maxIpaMetadata = 8_388_608
+	maxIpaMetadata         = 8_388_608
+	downloadCopyBufferSize = 65_536
 )
 
 // assembleIpa writes the downloaded archive to dstPath with the item's metadata and
 // licenses added; every other entry is copied without recompression.
 func assembleIpa(ctx context.Context, srcPath, dstPath string, item map[string]any) error {
-	return assembleIpaWithOptions(ctx, srcPath, dstPath, item, DownloadOptions{})
+	return assembleIpaWithOptions(ctx, srcPath, dstPath, item, DownloadOptions{}, false)
 }
 
-func assembleIpaWithOptions(ctx context.Context, srcPath, dstPath string, item map[string]any, options DownloadOptions) (err error) {
+func assembleIpaWithOptions(ctx context.Context, srcPath, dstPath string, item map[string]any, options DownloadOptions, md5Verified bool) (err error) {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -99,11 +104,25 @@ func assembleIpaWithOptions(ctx context.Context, srcPath, dstPath string, item m
 		}
 		err = removeDownloadFile(out.Name(), err)
 	}()
-	zw := zip.NewWriter(&downloadWriter{writer: out, options: options})
+	bw := bufio.NewWriterSize(out, downloadWriteBuffer)
+	var hasher hash.Hash
+	var writerTarget io.Writer = bw
+	if options.OnAssembled != nil {
+		hasher = sha256.New()
+		writerTarget = io.MultiWriter(bw, hasher)
+	}
+	dw := &downloadWriter{writer: writerTarget, options: options}
+	zw := zip.NewWriter(dw)
 	defer zw.Close()
-	buffer := make([]byte, 32_768)
-	if err := zipnorm.ReuseEntries(ctx, &zr.Reader, zw, replacements, buffer); err != nil {
-		return err
+	buffer := make([]byte, downloadCopyBufferSize)
+	if md5Verified {
+		if err := zipnorm.CopyRawEntries(ctx, &zr.Reader, zw, replacements, buffer); err != nil {
+			return err
+		}
+	} else {
+		if err := zipnorm.ReuseEntries(ctx, &zr.Reader, zw, replacements, buffer); err != nil {
+			return err
+		}
 	}
 	// Replace old entries; append metadata before licenses or portable manifest.
 	for _, entry := range additions {
@@ -114,6 +133,9 @@ func assembleIpaWithOptions(ctx context.Context, srcPath, dstPath string, item m
 	if err := zw.Close(); err != nil {
 		return fmt.Errorf("finalize ipa: %w", err)
 	}
+	if err := bw.Flush(); err != nil {
+		return fmt.Errorf("flush ipa: %w", err)
+	}
 	if err := out.Close(); err != nil {
 		return err
 	}
@@ -123,7 +145,13 @@ func assembleIpaWithOptions(ctx context.Context, srcPath, dstPath string, item m
 	if err := zr.Close(); err != nil {
 		return err
 	}
-	return os.Rename(out.Name(), dstPath)
+	if err := os.Rename(out.Name(), dstPath); err != nil {
+		return err
+	}
+	if options.OnAssembled != nil {
+		options.OnAssembled(hex.EncodeToString(hasher.Sum(nil)), dw.written)
+	}
+	return nil
 }
 
 func probeBundle(zr *zip.Reader) (bundleName, bundleExec string, sinfPaths []string, err error) {

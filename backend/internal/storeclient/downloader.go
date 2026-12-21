@@ -1,6 +1,7 @@
 package storeclient
 
 import (
+	"bufio"
 	"cmp"
 	"context"
 	"crypto/sha256"
@@ -32,6 +33,7 @@ const (
 	spaceCheckInterval    = 5 * time.Second
 	storageRetryDelay     = 5 * time.Second
 	downloadCopyBufferLen = 65_536
+	downloadWriteBufLen   = 524_288
 )
 
 func (s *Service) work() {
@@ -124,7 +126,9 @@ func (s *Service) downloadNext() bool {
 	defer unreserve()
 
 	progress := s.lib.Progress(job.Id)
+	downloadStart := time.Now()
 	size, gotSha, err := s.downloadIpaFile(ctx, partial, job.Url, job.Sha256, job.Total, progress)
+	downloadMs := time.Since(downloadStart).Milliseconds()
 	if err != nil {
 		s.lib.StorageFailure(err)
 		s.report("store_ipa_download", err)
@@ -147,16 +151,9 @@ func (s *Service) downloadNext() bool {
 	}
 
 	progress(applekit.DownloadProgress{Stage: "preparing"})
-	meta, err := ipa.Inspect(partial)
-	if err != nil {
-		s.report("store_ipa_inspect", err)
-		code := fault.InvalidPackage
-		if fault.Of(err) == fault.StorageFull {
-			code = fault.StorageFull
-		}
-		return finish(wire.Failed, code)
-	}
-	changed, repackErr := ipa.RepackIpa(ctx, partial, partial, ipa.RepackOptions{NormalizeZip: true})
+	repackStart := time.Now()
+	repacked, repackErr := ipa.RepackIpaWithHash(ctx, partial, partial, ipa.RepackOptions{NormalizeZip: true})
+	repackMs := time.Since(repackStart).Milliseconds()
 	if repackErr != nil {
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			return finish(wire.Failed, fault.DownloadTimeout)
@@ -172,7 +169,9 @@ func (s *Service) downloadNext() bool {
 		}
 		return finish(wire.Failed, code)
 	}
-	if changed || gotSha == "" {
+	if repacked.Sha256 != "" {
+		gotSha, size = repacked.Sha256, repacked.Size
+	} else if repacked.Changed || gotSha == "" {
 		var hashErr error
 		gotSha, size, hashErr = library.HashFile(partial)
 		if hashErr != nil {
@@ -182,11 +181,22 @@ func (s *Service) downloadNext() bool {
 		}
 	}
 
-	inspected, cacheTrusted, inspErr := s.lib.InspectTrustedPortable(partial)
-	if inspErr == nil {
-		meta = inspected.Metadata
-		job.CdHash = cmp.Or(job.CdHash, inspected.CodeSign.CdHash)
+	inspectStart := time.Now()
+	dlInsp, inspErr := s.lib.InspectDownloadedFile(partial, true)
+	inspectMs := time.Since(inspectStart).Milliseconds()
+	if inspErr != nil {
+		s.report("store_ipa_inspect", inspErr)
+		code := fault.InvalidPackage
+		if fault.Of(inspErr) == fault.StorageFull {
+			code = fault.StorageFull
+		}
+		return finish(wire.Failed, code)
 	}
+	meta := dlInsp.Metadata
+	cacheTrusted := dlInsp.CacheTrusted
+	job.CdHash = cmp.Or(job.CdHash, dlInsp.CdHash)
+	rawlog.Log("store download timings download_ms=%d repack_ms=%d inspect_ms=%d repacked=%t bytes=%d",
+		downloadMs, repackMs, inspectMs, repacked.Changed, size)
 
 	s.saveStoreIcon(ctx, job, partial)
 
@@ -199,6 +209,9 @@ func (s *Service) downloadNext() bool {
 
 	switch err = s.db.PublishStoreDownload(context.WithoutCancel(ctx), publishScope, partial, meta, job, size, gotSha, cacheTrusted); {
 	case err == nil:
+		if dlInsp.Details != nil {
+			s.lib.CacheInspection(gotSha, s.db.PackageFilePath(job.Id, gotSha), *dlInsp.Details, dlInsp.VerifyStatus, dlInsp.VerifyFull)
+		}
 		rawlog.Log("store download status=done code=none")
 		return true
 	case fault.Is(err, fault.Canceled):
@@ -236,8 +249,16 @@ func (s *Service) tryCacheHit(ctx context.Context, scope db.Scope, job db.StoreJ
 			if blobFileMatches(p, candidate.Size) {
 				if candidate.Trusted {
 					hit, cacheTrusted, blobPath = candidate, true, p
-				} else if inspected, trusted, inspErr := s.lib.InspectTrustedPortable(p); inspErr == nil && !inspected.NeedsZipNormalization {
-					hit, cacheTrusted, blobPath = candidate, trusted, p
+				} else if s.lib.InspectPortable != nil {
+					if inspected, _, trusted, inspErr := s.lib.InspectDownloadPortable(p, true); inspErr == nil && !inspected.NeedsZipNormalization {
+						hit, cacheTrusted, blobPath = candidate, trusted, p
+					}
+				} else if bi, inspErr := s.lib.InspectBlob(candidate.BlobSha256, p); inspErr == nil && !bi.Details.NeedsZipNormalization {
+					verify := bi.Verify
+					if !bi.VerifyFull && bi.Details.CodeSign.CryptId != 0 && bi.Details.PortableManifest == ipa.PortableValid {
+						verify = bi.Details.VerifyMainPortableRecipe(p)
+					}
+					hit, cacheTrusted, blobPath = candidate, library.IsTrustedPortable(bi.Details, verify), p
 				}
 			}
 		}
@@ -311,6 +332,7 @@ func (s *Service) downloadIpaFile(ctx context.Context, dstPath, rawUrl, expected
 	}
 	defer file.Close()
 
+	bw := bufio.NewWriterSize(file, downloadWriteBufLen)
 	hasher := sha256.New()
 	buf := make([]byte, downloadCopyBufferLen)
 	var received int64
@@ -336,7 +358,7 @@ func (s *Service) downloadIpaFile(ctx context.Context, dstPath, rawUrl, expected
 			if received > library.MaxTransferBytes {
 				return 0, "", fault.FileTooLarge
 			}
-			if _, wErr := file.Write(buf[:n]); wErr != nil {
+			if _, wErr := bw.Write(buf[:n]); wErr != nil {
 				return 0, "", wErr
 			}
 			_, _ = hasher.Write(buf[:n])
@@ -364,6 +386,9 @@ func (s *Service) downloadIpaFile(ctx context.Context, dstPath, rawUrl, expected
 		}
 	}
 
+	if err := bw.Flush(); err != nil {
+		return 0, "", err
+	}
 	if err := file.Close(); err != nil {
 		return 0, "", err
 	}

@@ -38,10 +38,11 @@ func (s *Service) Preflight(ctx context.Context, scope db.Scope, input wire.Sele
 		if statErr != nil || !info.Mode().IsRegular() {
 			return wire.HostingPreflight{}, fault.MissingPackage
 		}
-		inspected, inspectErr := ipa.InspectDetails(path)
+		bi, inspectErr := s.InspectBlob(entry.BlobSha256, path)
 		if inspectErr != nil {
 			return wire.HostingPreflight{}, fault.InvalidIpa
 		}
+		inspected := bi.Details
 
 		fpClass := wire.PreflightMissingLicense
 		sinfUserHex := ""

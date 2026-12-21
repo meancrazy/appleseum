@@ -234,6 +234,7 @@ func (d *Db) RequeueFailedDownloads(ctx context.Context, scope Scope, sessionId 
 	if err != nil {
 		return 0, 0, err
 	}
+	d.clearLiveProgress(ids...)
 	d.terminalMu.Lock()
 	for _, id := range ids {
 		delete(d.terminal, id)
@@ -248,10 +249,63 @@ type Progress struct {
 	Speed           float64
 }
 
-// SaveProgress updates a running transfer; a canceled one keeps its state.
+func (d *Db) clearLiveProgress(ids ...string) {
+	d.progressMu.Lock()
+	d.progressEpoch++
+	for _, id := range ids {
+		delete(d.progress, id)
+		delete(d.persisted, id)
+	}
+	d.progressMu.Unlock()
+}
+
+// SaveProgress keeps live transfer progress in memory and writes to SQLite only on
+// status transitions or when total size first becomes known.
 func (d *Db) SaveProgress(ctx context.Context, id string, p Progress) error {
-	_, err := d.conn.ExecContext(ctx, "UPDATE downloads SET status=?,received=?,total=?,speed=? WHERE package_id=? AND status IN "+running, p.Status, p.Received, max(p.Total, 0), p.Speed, id)
-	return err
+	total := max(p.Total, 0)
+	p.Total = total
+
+	d.progressMu.Lock()
+	epoch := d.progressEpoch
+	last, seen := d.persisted[id]
+	shouldWrite := !seen || last.status != p.Status || (last.total == 0 && total > 0)
+	if !shouldWrite {
+		if d.progress == nil {
+			d.progress = make(map[string]Progress)
+		}
+		d.progress[id] = p
+		d.progressMu.Unlock()
+		return nil
+	}
+	d.progressMu.Unlock()
+
+	res, err := d.conn.ExecContext(ctx, "UPDATE downloads SET status=?,received=?,total=CASE WHEN ?>0 THEN ? ELSE total END,speed=? WHERE package_id=? AND status IN "+running, p.Status, p.Received, total, total, p.Speed, id)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	d.progressMu.Lock()
+	if n > 0 {
+		if d.progressEpoch == epoch {
+			if d.progress == nil {
+				d.progress = make(map[string]Progress)
+			}
+			if d.persisted == nil {
+				d.persisted = make(map[string]persistedProgress)
+			}
+			persistedTotal := total
+			if persistedTotal == 0 {
+				persistedTotal = d.persisted[id].total
+			}
+			d.progress[id] = p
+			d.persisted[id] = persistedProgress{status: p.Status, total: persistedTotal}
+		}
+	} else {
+		delete(d.progress, id)
+		delete(d.persisted, id)
+	}
+	d.progressMu.Unlock()
+	return nil
 }
 
 // CancelDownload cancels a waiting transfer at once and marks a running one
@@ -277,6 +331,9 @@ func (d *Db) CancelDownload(ctx context.Context, scope Scope, id string) (bool, 
 		status = next
 		return err
 	})
+	if err == nil {
+		d.clearLiveProgress(id)
+	}
 	return status == wire.Canceling, err
 }
 
@@ -287,6 +344,7 @@ func (d *Db) Canceling(ctx context.Context, id string) (bool, error) {
 
 // FinishDownload records how a transfer ended; a canceled one stays canceled.
 func (d *Db) FinishDownload(ctx context.Context, id string, status wire.DownloadStatus, code fault.Code) error {
+	d.clearLiveProgress(id)
 	d.terminalMu.Lock()
 	defer d.terminalMu.Unlock()
 	end := transferEnd{status: status, code: code}
@@ -313,6 +371,7 @@ func (d *Db) finishDownload(ctx context.Context, id string, end transferEnd) err
 // RetryDownload queues an interrupted download again for the same session.
 // Store downloads preserve total so storage capacity checks on retry still reserve the known IPA size.
 func (d *Db) RetryDownload(ctx context.Context, id string) error {
+	d.clearLiveProgress(id)
 	_, err := d.conn.ExecContext(ctx, "UPDATE downloads SET status=?,received=0,total=CASE WHEN (SELECT source FROM packages WHERE id=downloads.package_id)='store' THEN total ELSE 0 END,speed=0,error='' WHERE package_id=? AND status IN "+running, wire.Queued, id)
 	return err
 }
@@ -513,6 +572,9 @@ func (d *Db) publish(ctx context.Context, id, partial string, size int64, versio
 	}
 	if err == nil && reused {
 		_ = os.Remove(partial)
+	}
+	if err == nil {
+		d.clearLiveProgress(id)
 	}
 	return err
 }

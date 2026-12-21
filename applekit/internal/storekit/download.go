@@ -1,6 +1,7 @@
 package storekit
 
 import (
+	"bufio"
 	"cmp"
 	"context"
 	"crypto/md5"
@@ -18,6 +19,10 @@ import (
 	"github.com/hyperion-cs/appleseum/applekit/internal/httpx"
 )
 
+const (
+	downloadWriteBuffer = 524_288
+)
+
 // Download is a licensed transfer detached from the mutable Apple session.
 // Separate prepared transfers may run concurrently, even after ForgetSecrets.
 type Download func(context.Context, string, func(DownloadProgress), DownloadOptions) (string, error)
@@ -33,6 +38,7 @@ type DownloadOptions struct {
 	BeforeWrite  func(total int64) error
 	CheckSpace   func() error
 	PrepareSinfs func(ctx context.Context, srcZipPath string, sinfs []SinfEntry) ([]byte, error)
+	OnAssembled  func(sha256Hex string, size int64)
 }
 
 type DownloadInfo struct {
@@ -123,7 +129,7 @@ func (s *Session) downloadItemWithOptions(ctx context.Context, item map[string]a
 	if progress != nil {
 		progress(DownloadProgress{Stage: "preparing"})
 	}
-	if err := assembleIpaWithOptions(ctx, tmp, outPath, item, options); err != nil {
+	if err := assembleIpaWithOptions(ctx, tmp, outPath, item, options, md5Expected != ""); err != nil {
 		return "", err
 	}
 	return outPath, nil
@@ -179,15 +185,19 @@ func (s *Session) fetchToFileWithOptions(ctx context.Context, url, path, expecte
 		}
 	}()
 
+	bw := bufio.NewWriterSize(f, downloadWriteBuffer)
 	var checksum hash.Hash
-	var destination io.Writer = f
+	var destination io.Writer = bw
 	if expectedMd5 != "" {
 		checksum = md5.New()
-		destination = io.MultiWriter(f, checksum)
+		destination = io.MultiWriter(bw, checksum)
 	}
 	pw := &progressWriter{total: resp.ContentLength, last: time.Now(), report: progress}
-	if _, err := io.Copy(&downloadWriter{writer: destination, options: options, idle: idle}, io.TeeReader(contextReader{ctx, resp.Body}, pw)); err != nil {
+	if _, err := io.CopyBuffer(&downloadWriter{writer: destination, options: options, idle: idle}, io.TeeReader(contextReader{ctx, resp.Body}, pw), make([]byte, downloadCopyBufferSize)); err != nil {
 		return fmt.Errorf("write download: %w", err)
+	}
+	if err := bw.Flush(); err != nil {
+		return fmt.Errorf("flush download: %w", err)
 	}
 	if err := ctx.Err(); err != nil {
 		return err

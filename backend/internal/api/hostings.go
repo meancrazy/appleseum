@@ -9,6 +9,7 @@ import (
 	"time"
 
 	applehosting "github.com/hyperion-cs/appleseum/applekit/hosting"
+	"github.com/hyperion-cs/appleseum/applekit/ipa"
 
 	"appleseum/backend/internal/db"
 	"appleseum/backend/internal/fault"
@@ -184,6 +185,10 @@ func (a *Server) startHosting(r *http.Request, v visit, input wire.HostingReques
 		AutoStop:      autoStop,
 		ReplaceId:     input.ReplaceId,
 		ResolveTarget: a.resolveDrmTarget(r, v, input.TargetDsid),
+		InspectDetails: func(blobSha256, path string) (ipa.Details, error) {
+			bi, err := a.library.InspectBlob(blobSha256, path)
+			return bi.Details, err
+		},
 	})
 	rawlog.Log("hosting start count=%d target_selected=%t has_target_account=%t auto_stop=%t error=%s",
 		item.Count, input.TargetDsid != "", item.TargetAccount != "", item.AutoStop, rawlog.Error(err))

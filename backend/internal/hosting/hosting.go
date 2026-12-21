@@ -39,14 +39,15 @@ func formatTargetAccount(label string, dsid uint64, user uint32) string {
 
 // StartParams configures one call to Start.
 type StartParams struct {
-	LibScope      db.Scope
-	HostingScope  db.Scope
-	Owner         Owner
-	SessionId     string
-	Selection     wire.Selection
-	AutoStop      bool
-	ReplaceId     string
-	ResolveTarget func() (ipa.TargetKey, error)
+	LibScope       db.Scope
+	HostingScope   db.Scope
+	Owner          Owner
+	SessionId      string
+	Selection      wire.Selection
+	AutoStop       bool
+	ReplaceId      string
+	ResolveTarget  func() (ipa.TargetKey, error)
+	InspectDetails func(blobSha256, path string) (ipa.Details, error)
 }
 
 // Start hosts the selected published files under one link, synthesizing
@@ -94,7 +95,11 @@ func Start(ctx context.Context, s *db.Db, p StartParams) (wire.Hosting, error) {
 		}
 		if !hasManifest {
 			if !boundConflict {
-				if inspected, err := ipa.InspectDetails(path); err == nil && len(inspected.Sinfs) > 0 && inspected.AccountHint != "" {
+				inspect := p.InspectDetails
+				if inspect == nil {
+					inspect = func(_, p string) (ipa.Details, error) { return ipa.InspectDetails(p) }
+				}
+				if inspected, err := inspect(entry.BlobSha256, path); err == nil && len(inspected.Sinfs) > 0 && inspected.AccountHint != "" {
 					if boundHint == "" {
 						boundHint = inspected.AccountHint
 					} else if boundHint != inspected.AccountHint {

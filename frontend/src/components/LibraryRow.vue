@@ -109,7 +109,14 @@ const errorDetail = computed(() => {
             :aria-valuemin="0"
             :aria-valuemax="100"
           >
-            <span :key="row.status" :style="{ transform: `scaleX(${(progress ?? 0) / 100})` }" />
+            <span
+              :key="row.status"
+              :style="
+                row.status === 'preparing'
+                  ? undefined
+                  : { transform: `scaleX(${(progress ?? 0) / 100})` }
+              "
+            />
           </div>
         </div>
         <button
@@ -228,7 +235,8 @@ const errorDetail = computed(() => {
 }
 .download-progress.indeterminate span {
   width: 35%;
-  transform: none !important;
+  transform: translateX(-100%);
+  transition: none;
   animation: shimmer 1.5s linear infinite;
 }
 .transfer-status {

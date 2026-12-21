@@ -69,31 +69,33 @@ func TestIshGcm(t *testing.T) {
 			}
 		}
 	}
-	block, _ := aes.NewCipher(make([]byte, 32))
-	g, _ := cipher.NewGCM(block)
-	input := make([]byte, 16_385)
-	for i := range input {
-		input[i] = next()
-	}
-	aad := []byte{23, 3, 3, 64, 17}
-	var nonce [12]byte
-	binary.BigEndian.PutUint64(nonce[4:], 123)
-	sealed := g.Seal(nil, nonce[:], input, aad)
-	var wg sync.WaitGroup
-	for i := 0; i < 8; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for j := 0; j < 32; j++ {
-				output, err := g.Open(nil, nonce[:], sealed, aad)
-				if err != nil || !bytes.Equal(output, input) {
-					t.Errorf("concurrent Open: %v", err)
-					return
+	for _, keySize := range []int{16, 32} {
+		block, _ := aes.NewCipher(make([]byte, keySize))
+		g, _ := cipher.NewGCM(block)
+		input := make([]byte, 16_385)
+		for i := range input {
+			input[i] = next()
+		}
+		aad := []byte{23, 3, 3, 64, 17}
+		var nonce [12]byte
+		binary.BigEndian.PutUint64(nonce[4:], 123)
+		sealed := g.Seal(nil, nonce[:], input, aad)
+		var wg sync.WaitGroup
+		for i := 0; i < 8; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for j := 0; j < 32; j++ {
+					output, err := g.Open(nil, nonce[:], sealed, aad)
+					if err != nil || !bytes.Equal(output, input) {
+						t.Errorf("concurrent Open keySize=%d: %v", keySize, err)
+						return
+					}
 				}
-			}
-		}()
+			}()
+		}
+		wg.Wait()
 	}
-	wg.Wait()
 }
 
 func TestIshGhash(t *testing.T) {

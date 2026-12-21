@@ -67,25 +67,19 @@ type machoVerifyProbe struct {
 	pages         []machoPageSample
 }
 
-func inspectMachoSignature(r io.Reader, roots *x509.CertPool, hasCodeResources bool, profile parsedProfile, infoPlistRaw, codeResourcesRaw []byte, now time.Time) (CodeSignDetails, *machoVerifyProbe, error) {
+func readMachoSignatureInput(r io.Reader) (layout machoLayout, sliceOffset uint64, sampled map[uint32][]byte, sigBlob []byte, status CodeSignStatus, err error) {
 	const fatArchSize = 20
 	const fatArch64Size = 32
-	details := CodeSignDetails{
-		HasCodeResources:       hasCodeResources,
-		HasProvisioningProfile: profile.present,
-	}
-	applyProfileDetails(&details, profile, false, now)
 	var head [8]byte
 	if _, err := io.ReadFull(r, head[:]); err != nil {
-		return details, nil, err
+		return machoLayout{}, 0, nil, nil, "", err
 	}
 	pos := uint64(8)
-	var sliceOffset uint64
 	bigMagic := binary.BigEndian.Uint32(head[:4])
 	if bigMagic == fatMagic32 || bigMagic == fatMagic64 {
 		count := binary.BigEndian.Uint32(head[4:8])
 		if count == 0 || count > maxFatArches {
-			return details, nil, errors.New("ipa: invalid universal Mach-O header")
+			return machoLayout{}, 0, nil, nil, "", errors.New("ipa: invalid universal Mach-O header")
 		}
 		entrySize := fatArchSize
 		if bigMagic == fatMagic64 {
@@ -93,7 +87,7 @@ func inspectMachoSignature(r io.Reader, roots *x509.CertPool, hasCodeResources b
 		}
 		table := make([]byte, int(count)*entrySize)
 		if _, err := io.ReadFull(r, table); err != nil {
-			return details, nil, err
+			return machoLayout{}, 0, nil, nil, "", err
 		}
 		pos += uint64(len(table))
 		foundArm64 := false
@@ -114,40 +108,75 @@ func inspectMachoSignature(r io.Reader, roots *x509.CertPool, hasCodeResources b
 			}
 		}
 		if sliceOffset < pos || sliceOffset-pos > 1<<62 {
-			return details, nil, errors.New("ipa: invalid universal Mach-O slice offset")
+			return machoLayout{}, 0, nil, nil, "", errors.New("ipa: invalid universal Mach-O slice offset")
 		}
 		if err := skipStream(r, int64(sliceOffset-pos)); err != nil {
-			return details, nil, err
+			return machoLayout{}, 0, nil, nil, "", err
 		}
 		if _, err := io.ReadFull(r, head[:]); err != nil {
-			return details, nil, err
+			return machoLayout{}, 0, nil, nil, "", err
 		}
 	}
 
 	layout, headerBuf, err := parseThinMachoLayout(r, head)
 	if err != nil {
-		return details, nil, err
+		return machoLayout{}, 0, nil, nil, "", err
 	}
 	slicePos := uint64(len(headerBuf))
-	details.CryptId = layout.cryptId
 	if !layout.hasSignature || layout.sigSize == 0 {
-		details.Status = CodeSignUnsigned
-		return details, nil, nil
+		return layout, sliceOffset, nil, nil, CodeSignUnsigned, nil
 	}
 	if uint64(layout.sigSize) > maxCodeSignatureSize || layout.sigOffset < slicePos {
-		details.Status = CodeSignInvalid
-		return details, nil, nil
+		return layout, sliceOffset, nil, nil, CodeSignInvalid, nil
 	}
 
-	sampled, err := captureSamplePages(r, headerBuf, int64(slicePos), layout)
+	sampled, err = captureSamplePages(r, headerBuf, int64(slicePos), layout)
+	if err != nil {
+		return layout, sliceOffset, nil, nil, "", err
+	}
+	sigBlob = make([]byte, layout.sigSize)
+	if _, err := io.ReadFull(r, sigBlob); err != nil {
+		return layout, sliceOffset, nil, nil, "", err
+	}
+	return layout, sliceOffset, sampled, sigBlob, "", nil
+}
+
+func probeMachoSignature(r io.Reader) (*machoVerifyProbe, error) {
+	layout, sliceOffset, sampled, sigBlob, _, err := readMachoSignatureInput(r)
+	if err != nil || sigBlob == nil {
+		return nil, err
+	}
+	slots, ok := parseSuperBlob(sigBlob)
+	if !ok || len(slots.primaryCd) == 0 {
+		return nil, nil
+	}
+	preCd, ok := parseCodeDirectory(slots.primaryCd)
+	if !ok {
+		return nil, nil
+	}
+	if !preCd.hasPreEncryptHashes && len(slots.altCd) > 0 {
+		if parsedAlt, ok := parseCodeDirectory(slots.altCd); ok && parsedAlt.hasPreEncryptHashes {
+			preCd = parsedAlt
+		}
+	}
+	return buildVerifyProbe(layout, sliceOffset, preCd, sampled), nil
+}
+
+func inspectMachoSignature(r io.Reader, roots *x509.CertPool, hasCodeResources bool, profile parsedProfile, infoPlistRaw, codeResourcesRaw []byte, now time.Time) (CodeSignDetails, *machoVerifyProbe, error) {
+	details := CodeSignDetails{
+		HasCodeResources:       hasCodeResources,
+		HasProvisioningProfile: profile.present,
+	}
+	applyProfileDetails(&details, profile, false, now)
+	layout, sliceOffset, sampled, sigBlob, status, err := readMachoSignatureInput(r)
 	if err != nil {
 		return details, nil, err
 	}
-	sigBlob := make([]byte, layout.sigSize)
-	if _, err := io.ReadFull(r, sigBlob); err != nil {
-		return details, nil, err
+	details.CryptId = layout.cryptId
+	if status != "" {
+		details.Status = status
+		return details, nil, nil
 	}
-
 	verified, probe := verifyCodeSignatureBlob(sigBlob, roots, hasCodeResources, profile, layout, sliceOffset, sampled, infoPlistRaw, codeResourcesRaw, now)
 	return verified, probe, nil
 }

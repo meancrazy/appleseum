@@ -30,7 +30,7 @@ type Metadata struct {
 
 // Inspect reads the main app metadata without contacting Apple.
 func Inspect(path string) (Metadata, error) {
-	archive, err := zip.OpenReader(path)
+	archive, err := openZipReader(path)
 	if err != nil {
 		return Metadata{}, err
 	}
@@ -83,7 +83,7 @@ func Inspect(path string) (Metadata, error) {
 
 // Artwork returns decodable artwork bytes from an IPA, without UI resizing.
 func Artwork(path string) ([]byte, error) {
-	archive, err := zip.OpenReader(path)
+	archive, err := openZipReader(path)
 	if err != nil {
 		return nil, err
 	}

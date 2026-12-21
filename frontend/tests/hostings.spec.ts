@@ -48,7 +48,7 @@ for (const width of [375, 1_280]) {
     const start = page.getByRole('button', { name: 'Установить', exact: true })
     await selected.click()
     await start.click()
-    const dialog = page.getByRole('dialog', { name: 'Приложения готовы к установке' })
+    const dialog = page.getByRole('dialog', { name: 'Приложения готовы' })
     await expect(dialog).toBeVisible()
     await expect(selected).toHaveAttribute('aria-checked', 'false')
     const oneTime = dialog.getByRole('switch', { name: 'Одноразовая раздача', exact: true })
@@ -86,7 +86,7 @@ test('install link opens in place without displaying its raw URL', async ({ page
   await page.getByRole('link', { name: 'Загрузки', exact: true }).click()
   await page.getByRole('checkbox', { name: 'Example App', exact: true }).click()
   await page.getByRole('button', { name: /^Установить/ }).click()
-  const dialog = page.getByRole('dialog', { name: 'Приложения готовы к установке' })
+  const dialog = page.getByRole('dialog', { name: 'Приложения готовы' })
   await expect(dialog).toBeVisible()
   const open = dialog.getByRole('link', { name: 'Установить', exact: true })
   await expect(open).not.toHaveAttribute('target', '_blank')
@@ -116,7 +116,7 @@ test('copy install link over HTTP without displaying a link field', async ({ pag
   })
   await page.getByRole('checkbox', { name: 'Example App', exact: true }).click()
   await page.getByRole('button', { name: /^Установить/ }).click()
-  const dialog = page.getByRole('dialog', { name: 'Приложения готовы к установке' })
+  const dialog = page.getByRole('dialog', { name: 'Приложения готовы' })
   await expect(dialog.getByRole('link', { name: 'Установить', exact: true })).toHaveCount(0)
   const qrImage = dialog.getByRole('img', { name: 'QR-код для установки приложений', exact: true })
   await expect(qrImage).toBeVisible()
@@ -149,7 +149,7 @@ test('desktop QR passively tracks installation progress once scanned', async ({ 
   await page.goto('/downloads')
   await page.getByRole('checkbox', { name: 'Example App', exact: true }).click()
   await page.getByRole('button', { name: /^Установить/ }).click()
-  const dialog = page.getByRole('dialog', { name: 'Приложения готовы к установке' })
+  const dialog = page.getByRole('dialog', { name: 'Приложения готовы' })
   await expect(
     dialog.getByRole('img', { name: 'QR-код для установки приложений', exact: true }),
   ).toBeVisible()
@@ -189,7 +189,7 @@ test('desktop falls back to Safari instructions when qrUrl is absent', async ({ 
   await page.goto('/downloads')
   await page.getByRole('checkbox', { name: 'Example App', exact: true }).click()
   await page.getByRole('button', { name: /^Установить/ }).click()
-  const dialog = page.getByRole('dialog', { name: 'Приложения готовы к установке' })
+  const dialog = page.getByRole('dialog', { name: 'Приложения готовы' })
   await expect(dialog).toContainText('Откройте эту страницу в Safari на iPhone/iPad')
   await expect(dialog.locator('img.hosting-qr-image')).toHaveCount(0)
 })
@@ -224,7 +224,7 @@ test('non-Safari iOS browser skips QR and passively tracks copied link', async (
   await page.goto('/downloads')
   await page.getByRole('checkbox', { name: 'Example App', exact: true }).click()
   await page.getByRole('button', { name: /^Установить/ }).click()
-  const dialog = page.getByRole('dialog', { name: 'Приложения готовы к установке' })
+  const dialog = page.getByRole('dialog', { name: 'Приложения готовы' })
   await expect(dialog).toContainText('Откройте эту страницу в Safari на iPhone/iPad')
   await expect(dialog.locator('img.hosting-qr-image')).toHaveCount(0)
   expect(qrRequests).toBe(0)
@@ -326,7 +326,7 @@ for (const device of ['iPhone 13', 'iPad Mini']) {
         await page.goto('/downloads')
         await page.getByRole('checkbox', { name: 'Example App', exact: true }).tap()
         await page.getByRole('button', { name: 'Установить', exact: true }).tap()
-        const dialog = page.getByRole('dialog', { name: 'Приложения готовы к установке' })
+        const dialog = page.getByRole('dialog', { name: 'Приложения готовы' })
         await expect(dialog).toBeVisible()
         const install = dialog.getByRole('link', { name: 'Установить', exact: true })
         await expect(install).toBeVisible()
@@ -503,7 +503,7 @@ for (const width of [375, 1_440]) {
         .getByRole('button', { name: 'Детали', exact: true })
         .click()
     }
-    const view = page.getByRole('dialog', { name: 'Приложения готовы к установке', exact: true })
+    const view = page.getByRole('dialog', { name: 'Приложения готовы', exact: true })
     await expect(view).toBeVisible()
     await view.getByRole('button', { name: 'Закрыть', exact: true }).click()
     await expect(firstCheck).toHaveAttribute('aria-checked', 'true')
@@ -677,7 +677,7 @@ test('auto-stopped hosting switches to stopped view, hides QR and controls, and 
   await page.goto('/downloads')
   await page.getByRole('checkbox', { name: 'Example App', exact: true }).click()
   await page.getByRole('button', { name: /^Установить/ }).click()
-  const dialog = page.getByRole('dialog', { name: 'Приложения готовы к установке', exact: true })
+  const dialog = page.getByRole('dialog', { name: 'Приложения готовы', exact: true })
   await expect(
     dialog.getByRole('img', { name: 'QR-код для установки приложений', exact: true }),
   ).toBeVisible()
@@ -760,7 +760,7 @@ test('unified dialog falls back to prepare on mismatched bound target and restor
   await page.getByRole('button', { name: /^Установить/ }).click()
 
   const activeDialog = page.getByRole('dialog', {
-    name: 'Приложения готовы к установке',
+    name: 'Приложения готовы',
     exact: true,
   })
   await expect(activeDialog).toBeVisible()
@@ -854,7 +854,7 @@ test('acquiring a new key from active QR dialog opens prepare view when bound mi
   await page.getByRole('button', { name: /^Установить/ }).click()
 
   const activeDialog = page.getByRole('dialog', {
-    name: 'Приложения готовы к установке',
+    name: 'Приложения готовы',
     exact: true,
   })
   await expect(activeDialog).toBeVisible()
@@ -960,7 +960,7 @@ test('host anyway on bound IPA resyncs target dropdown to bound account', async 
   await page.getByRole('button', { name: /^Установить/ }).click()
 
   const activeDialog = page.getByRole('dialog', {
-    name: 'Приложения готовы к установке',
+    name: 'Приложения готовы',
     exact: true,
   })
   await expect(activeDialog).toBeVisible()
@@ -1066,7 +1066,7 @@ test('acquiring a key that matches active bound hosting skips redundant replace 
   await prepareDialog.getByRole('button', { name: 'Всё равно установить', exact: true }).click()
 
   const activeDialog = page.getByRole('dialog', {
-    name: 'Приложения готовы к установке',
+    name: 'Приложения готовы',
     exact: true,
   })
   await expect(activeDialog).toBeVisible()
@@ -1109,7 +1109,7 @@ test('desktop QR hides on active one-time transfer, rotates on failure, and stay
   await page.goto('/downloads')
   await page.getByRole('checkbox', { name: 'Example App', exact: true }).click()
   await page.getByRole('button', { name: /^Установить/ }).click()
-  const dialog = page.getByRole('dialog', { name: 'Приложения готовы к установке' })
+  const dialog = page.getByRole('dialog', { name: 'Приложения готовы' })
   const qr = dialog.getByRole('img', { name: 'QR-код для установки приложений', exact: true })
   const copy = dialog.getByRole('button', { name: 'скопировать ссылку', exact: true })
   const toggle = dialog.getByRole('switch', { name: 'Одноразовая раздача', exact: true })
@@ -1196,7 +1196,7 @@ test('desktop QR hides on active one-time transfer, rotates on failure, and stay
   await page.goto('/downloads')
   await page.getByRole('checkbox', { name: 'Example App', exact: true }).click()
   await page.getByRole('button', { name: /^Установить/ }).click()
-  const multiDialog = page.getByRole('dialog', { name: 'Приложения готовы к установке' })
+  const multiDialog = page.getByRole('dialog', { name: 'Приложения готовы' })
   const multiQr = multiDialog.getByRole('img', {
     name: 'QR-код для установки приложений',
     exact: true,
@@ -1279,7 +1279,7 @@ test.describe('short target account sheet on mobile', () => {
     await page.getByRole('checkbox', { name: 'Example App', exact: true }).tap()
     await page.getByRole('button', { name: /^Установить/ }).tap()
     const activeDialog = page.getByRole('dialog', {
-      name: 'Приложения готовы к установке',
+      name: 'Приложения готовы',
       exact: true,
     })
     await expect(activeDialog).toBeVisible()

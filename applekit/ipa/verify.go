@@ -10,7 +10,6 @@ import (
 	"path"
 	"slices"
 	"strings"
-	"time"
 
 	"github.com/hyperion-cs/appleseum/applekit/internal/bundle"
 	"github.com/hyperion-cs/appleseum/applekit/internal/fairplay"
@@ -40,7 +39,7 @@ type FairPlayVerifyStatus string
 // VerifyFairPlayKey verifies innerKey against the Mach-O executable corresponding to sinfPath
 // inside ipaPath using cached inspection state when available.
 func (d *Details) VerifyFairPlayKey(ipaPath, sinfPath string, innerKey [16]byte) FairPlayVerifyStatus {
-	archive, err := zip.OpenReader(ipaPath)
+	archive, err := openZipReader(ipaPath)
 	if err != nil {
 		return FairPlayVerifyUnavailable
 	}
@@ -58,7 +57,7 @@ func (d *Details) VerifyFairPlayKey(ipaPath, sinfPath string, innerKey [16]byte)
 // VerifyFairPlayKey opens ipaPath and verifies innerKey against the Mach-O executable
 // corresponding to sinfPath.
 func VerifyFairPlayKey(ipaPath, sinfPath string, innerKey [16]byte) (FairPlayVerifyStatus, error) {
-	archive, err := zip.OpenReader(ipaPath)
+	archive, err := openZipReader(ipaPath)
 	if err != nil {
 		return FairPlayVerifyUnavailable, err
 	}
@@ -66,9 +65,20 @@ func VerifyFairPlayKey(ipaPath, sinfPath string, innerKey [16]byte) (FairPlayVer
 	return verifyKeyInArchive(archive.File, "", nil, sinfPath, innerKey), nil
 }
 
+// VerifyMainPortableRecipe verifies only the main app executable's recipe from AppleseumManifest.json
+// using cached inspection state when available, avoiding decompressing nested extensions/frameworks.
+// If no recipe matches the main app bundle prefix, it falls back to the first recipe.
+func (d *Details) VerifyMainPortableRecipe(ipaPath string) FairPlayVerifyStatus {
+	return d.verifyPortableRecipes(ipaPath, true)
+}
+
 // VerifyPortableRecipes verifies every recipe stored in AppleseumManifest.json inside ipaPath.
 func (d *Details) VerifyPortableRecipes(ipaPath string) FairPlayVerifyStatus {
-	archive, err := zip.OpenReader(ipaPath)
+	return d.verifyPortableRecipes(ipaPath, false)
+}
+
+func (d *Details) verifyPortableRecipes(ipaPath string, mainOnly bool) FairPlayVerifyStatus {
+	archive, err := openZipReader(ipaPath)
 	if err != nil {
 		return FairPlayVerifyUnavailable
 	}
@@ -96,8 +106,32 @@ func (d *Details) VerifyPortableRecipes(ipaPath string) FairPlayVerifyStatus {
 		cachedProbe = d.mainProbe
 	}
 
+	items := doc.Sinfs
+	if mainOnly && len(items) > 1 {
+		selected := items[0]
+		matched := false
+		if cachedPrefix != "" {
+			for _, item := range items {
+				if bundlePrefix, _, ok := splitSinfPath(item.SinfPath); ok && bundlePrefix == cachedPrefix {
+					selected = item
+					matched = true
+					break
+				}
+			}
+		}
+		if !matched {
+			for _, item := range items {
+				if IsMainAppSinfPath(item.SinfPath) {
+					selected = item
+					break
+				}
+			}
+		}
+		items = []PortableSinfRecipe{selected}
+	}
+
 	aggregate := FairPlayVerifyNone
-	for _, item := range doc.Sinfs {
+	for _, item := range items {
 		var key [16]byte
 		copy(key[:], item.InnerKey)
 		status := verifyKeyInArchive(archive.File, cachedPrefix, cachedProbe, item.SinfPath, key)
@@ -170,6 +204,12 @@ func verifyKeyInArchive(files []*zip.File, cachedPrefix string, cachedProbe *mac
 	return FairPlayVerifyVerified
 }
 
+// IsMainAppSinfPath reports whether sinfPath belongs to the top-level Payload/<App>.app/SC_Info/ bundle.
+func IsMainAppSinfPath(sinfPath string) bool {
+	bundlePrefix, _, ok := splitSinfPath(sinfPath)
+	return ok && bundle.MainName(bundlePrefix+"Info.plist") != ""
+}
+
 func splitSinfPath(sinfPath string) (bundlePrefix, stem string, ok bool) {
 	cleaned := path.Clean(sinfPath)
 	idx := strings.LastIndex(cleaned, scInfoDirSegment)
@@ -203,7 +243,7 @@ func probeBundleExecutable(files []*zip.File, bundlePrefix, stem string) *machoV
 		return nil
 	}
 	defer rc.Close()
-	_, probe, err := inspectMachoSignature(rc, nil, false, parsedProfile{}, nil, nil, time.Time{})
+	probe, err := probeMachoSignature(rc)
 	if err != nil {
 		return nil
 	}
@@ -258,7 +298,7 @@ func findZipEntry(files []*zip.File, name string) *zip.File {
 // ReadPortableManifest reads and validates AppleseumManifest.json from ipaPath.
 // Returns os.ErrNotExist wrapped when AppleseumManifest.json is absent.
 func ReadPortableManifest(ipaPath string) (PortableManifest, error) {
-	archive, err := zip.OpenReader(ipaPath)
+	archive, err := openZipReader(ipaPath)
 	if err != nil {
 		return PortableManifest{}, err
 	}

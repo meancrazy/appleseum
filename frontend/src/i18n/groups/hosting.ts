@@ -8,7 +8,7 @@ export const ru = {
   confirmStopHosting: 'Остановить раздачу?',
   confirmStopHostings: 'Остановить выбранные раздачи?',
   hostingMimicryListTitle: 'Выбранные приложения',
-  hostingTitle: 'Приложения готовы к установке',
+  hostingTitle: 'Приложения готовы',
   hostingSafariRequired: (publicMode: boolean) =>
     `Откройте эту страницу в Safari на iPhone/iPad${publicMode ? '' : ' в той же локальной сети'} и следуйте инструкциям установки.`,
   hostingCopyAlternative:
@@ -124,7 +124,7 @@ export const en: typeof ru = {
   confirmStopHosting: 'Stop hosting?',
   confirmStopHostings: 'Stop selected hosting sessions?',
   hostingMimicryListTitle: 'Selected apps',
-  hostingTitle: 'Your apps are ready to install',
+  hostingTitle: 'Apps are ready',
   hostingSafariRequired: (publicMode: boolean) =>
     `Open this page in Safari on your iPhone/iPad${publicMode ? '' : ' on the same local network'} and follow the installation instructions.`,
   hostingCopyAlternative:

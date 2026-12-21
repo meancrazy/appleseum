@@ -28,11 +28,21 @@ func ImportedAppId(bundle string) int64 {
 	return -1 - int64(binary.BigEndian.Uint64(sum[:8])>>1)
 }
 
-func inspectImport(ctx context.Context, path string) (ipa.Metadata, string, string, int64, error) {
+type importResult struct {
+	metadata     ipa.Metadata
+	cdHash       string
+	blobSha256   string
+	finalSize    int64
+	details      *ipa.Details
+	verifyStatus ipa.FairPlayVerifyStatus
+	verifyFull   bool
+}
+
+func inspectImport(ctx context.Context, path string) (importResult, error) {
 	m, err := ipa.Inspect(path)
 	if err != nil || !wire.Text(m.Bundle, wire.MaxBundleIdLength) || !wire.Text(m.Version, wire.MaxMetadataLength) ||
 		!wire.Text(m.DisplayVersion, wire.MaxMetadataLength) || !wire.Text(m.MinimumOs, wire.MaxMetadataLength) || !wire.Text(m.Name, wire.MaxFilenameBytes) {
-		return ipa.Metadata{}, "", "", 0, fault.InvalidIpa
+		return importResult{}, fault.InvalidIpa
 	}
 	if m.Name == "" {
 		m.Name = m.Bundle
@@ -41,56 +51,84 @@ func inspectImport(ctx context.Context, path string) (ipa.Metadata, string, stri
 	manifest, err := ipa.ReadPortableManifest(path)
 	if err != nil {
 		if errors.Is(err, ipa.ErrInvalidPortableManifest) {
-			return ipa.Metadata{}, "", "", 0, fault.InvalidIpa
+			return importResult{}, fault.InvalidIpa
 		}
 		if !errors.Is(err, os.ErrNotExist) {
-			return ipa.Metadata{}, "", "", 0, err
+			return importResult{}, err
 		}
-		if _, repackErr := ipa.RepackIpa(ctx, path, path, ipa.RepackOptions{
+		repacked, repackErr := ipa.RepackIpaWithHash(ctx, path, path, ipa.RepackOptions{
 			NormalizeZip: true,
-		}); repackErr != nil {
-			return ipa.Metadata{}, "", "", 0, repackErr
+		})
+		if repackErr != nil {
+			return importResult{}, repackErr
 		}
+		var cached *ipa.Details
 		if details, dErr := ipa.InspectDetails(path); dErr == nil {
 			cdHash = details.CodeSign.CdHash
+			cached = &details
 		}
-		blobSha256, finalSize, hashErr := HashFile(path)
-		if hashErr != nil {
-			return ipa.Metadata{}, "", "", 0, hashErr
+		blobSha256, finalSize := repacked.Sha256, repacked.Size
+		if blobSha256 == "" {
+			var hashErr error
+			blobSha256, finalSize, hashErr = HashFile(path)
+			if hashErr != nil {
+				return importResult{}, hashErr
+			}
 		}
-		return m, cdHash, blobSha256, finalSize, nil
+		return importResult{
+			metadata:   m,
+			cdHash:     cdHash,
+			blobSha256: blobSha256,
+			finalSize:  finalSize,
+			details:    cached,
+		}, nil
 	}
 	defer manifest.Clear()
 
 	inspected, err := ipa.InspectDetails(path)
 	if err != nil || inspected.PortableManifest != ipa.PortableValid {
-		return ipa.Metadata{}, "", "", 0, fault.InvalidIpa
+		return importResult{}, fault.InvalidIpa
 	}
 	cdHash = inspected.CodeSign.CdHash
 	verifyStatus := inspected.VerifyPortableRecipes(path)
 	if verifyStatus == ipa.FairPlayVerifyMismatch || verifyStatus == ipa.FairPlayVerifyUnavailable {
-		return ipa.Metadata{}, "", "", 0, fault.InvalidIpa
+		return importResult{}, fault.InvalidIpa
 	}
 	manifestBytes, encErr := ipa.EncodePortableManifest(manifest.Sinfs)
 	if encErr != nil {
-		return ipa.Metadata{}, "", "", 0, fault.InvalidIpa
+		return importResult{}, fault.InvalidIpa
 	}
-	_, repackErr := ipa.RepackIpa(ctx, path, path, ipa.RepackOptions{
+	defer clear(manifestBytes)
+	opts := ipa.RepackOptions{
 		RemoveSinfs:      true,
 		CleanMetadata:    true,
 		PortableManifest: manifestBytes,
 		AllowInPlace:     true,
 		NormalizeZip:     true,
-	})
-	clear(manifestBytes)
+	}
+	repacked, repackErr := ipa.RepackIpaWithHash(ctx, path, path, opts)
 	if repackErr != nil {
-		return ipa.Metadata{}, "", "", 0, repackErr
+		return importResult{}, repackErr
 	}
-	blobSha256, finalSize, err := HashFile(path)
-	if err != nil {
-		return ipa.Metadata{}, "", "", 0, err
+	blobSha256, finalSize := repacked.Sha256, repacked.Size
+	if blobSha256 == "" {
+		blobSha256, finalSize, err = HashFile(path)
+		if err != nil {
+			return importResult{}, err
+		}
 	}
-	return m, cdHash, blobSha256, finalSize, nil
+	if repacked.Changed {
+		inspected = applyRepackToDetails(inspected, opts)
+	}
+	return importResult{
+		metadata:     m,
+		cdHash:       cdHash,
+		blobSha256:   blobSha256,
+		finalSize:    finalSize,
+		details:      &inspected,
+		verifyStatus: verifyStatus,
+		verifyFull:   true,
+	}, nil
 }
 
 // Upload receives one IPA as a running transfer that Cancel can stop.
@@ -177,15 +215,18 @@ func (u *Upload) Publish(ctx context.Context) error {
 	if err := u.file.Close(); err != nil {
 		return err
 	}
-	metadata, cdHash, blobSha256, finalSize, err := inspectImport(ctx, u.file.Name())
+	res, err := inspectImport(ctx, u.file.Name())
 	if err != nil {
 		return err
 	}
 	// The uploader owns the file, whichever account its signature names.
-	appId := ImportedAppId(metadata.Bundle)
+	appId := ImportedAppId(res.metadata.Bundle)
 	u.s.Icons.FromIpa(ctx, u.owner, appId, u.file.Name())
-	if err = u.s.db.PublishImport(ctx, u.id, u.owner, appId, u.file.Name(), metadata, finalSize, cdHash, blobSha256); err != nil {
+	if err = u.s.db.PublishImport(ctx, u.id, u.owner, appId, u.file.Name(), res.metadata, res.finalSize, res.cdHash, res.blobSha256); err != nil {
 		return err
+	}
+	if res.details != nil {
+		u.s.CacheInspection(res.blobSha256, u.s.db.PackageFilePath(u.id, res.blobSha256), *res.details, res.verifyStatus, res.verifyFull)
 	}
 	u.published = true
 	return nil

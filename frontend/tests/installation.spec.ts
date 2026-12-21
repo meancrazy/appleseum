@@ -61,7 +61,7 @@ async function openInstallation(page: Page, count = 1) {
   await page.goto('/downloads')
   await page.getByRole('checkbox', { name: 'Example App', exact: true }).tap()
   await page.getByRole('button', { name: 'Установить', exact: true }).tap()
-  const dialog = page.getByRole('dialog', { name: 'Приложения готовы к установке' })
+  const dialog = page.getByRole('dialog', { name: 'Приложения готовы' })
   await expect(dialog).toBeVisible()
   return { dialog, control }
 }
@@ -381,7 +381,7 @@ test('iOS Safari enforces install cooldown, hides delivery during one-time trans
   await page.goto('/downloads')
   await page.getByRole('checkbox', { name: 'Example App', exact: true }).tap()
   await page.getByRole('button', { name: 'Установить', exact: true }).tap()
-  const multiDialog = page.getByRole('dialog', { name: 'Приложения готовы к установке' })
+  const multiDialog = page.getByRole('dialog', { name: 'Приложения готовы' })
   const multiInstall = multiDialog.getByRole('link', { name: 'Установить', exact: true })
   const multiCopy = multiDialog.getByRole('button', { name: 'скопировать ссылку', exact: true })
   await multiInstall.tap()

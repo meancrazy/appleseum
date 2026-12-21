@@ -186,6 +186,11 @@ func (w *Workspace) download() bool {
 			}
 		}
 	}
+	var metadata ipa.Metadata
+	var cdHash, blobSha256 string
+	var cacheTrusted bool
+	var size int64
+	var dlInsp library.DownloadInspection
 	capacityWait := false
 	if err == nil {
 		var unreserve func()
@@ -194,6 +199,7 @@ func (w *Workspace) download() bool {
 				unreserve()
 			}
 		}()
+		downloadStart := time.Now()
 		_, err = transfer(ctx, partial, lib.Progress(job.Id), applekit.DownloadOptions{
 			MaxBytes:    library.MaxTransferBytes,
 			IdleTimeout: 2 * time.Minute,
@@ -205,40 +211,45 @@ func (w *Workspace) download() bool {
 			},
 			CheckSpace:   lib.CheckStorage,
 			PrepareSinfs: w.prepareDownloadSinfs(identity.Owner),
+			OnAssembled: func(shaHex string, n int64) {
+				blobSha256 = shaHex
+				size = n
+			},
 		})
+		downloadMs := time.Since(downloadStart).Milliseconds()
 		if err != nil {
 			code = downloadFailure(err)
+		}
+		if err == nil {
+			inspectStart := time.Now()
+			var inspErr error
+			dlInsp, inspErr = lib.InspectDownloadedFile(partial, true)
+			if inspErr != nil {
+				w.r.cfg.Report("ipa_inspect", inspErr)
+				err = inspErr
+				code = fault.InvalidPackage
+				if fault.Of(inspErr) == fault.StorageFull {
+					code = fault.StorageFull
+				}
+			} else {
+				metadata = dlInsp.Metadata
+				cdHash = dlInsp.CdHash
+				cacheTrusted = dlInsp.CacheTrusted
+			}
+			if err == nil && blobSha256 == "" {
+				var hashErr error
+				blobSha256, size, hashErr = library.HashFile(partial)
+				if hashErr != nil {
+					err = hashErr
+					code = fault.Of(hashErr)
+				}
+			}
+			rawlog.Log("appstore download timings download_ms=%d inspect_ms=%d bytes=%d", downloadMs, time.Since(inspectStart).Milliseconds(), size)
 		}
 	}
 	if err != nil {
 		lib.StorageFailure(err)
 		w.r.cfg.Report("ipa_download", err)
-	}
-	var metadata ipa.Metadata
-	var cdHash, blobSha256 string
-	var cacheTrusted bool
-	var size int64
-	if err == nil {
-		if metadata, err = ipa.Inspect(partial); err != nil {
-			w.r.cfg.Report("ipa_inspect", err)
-			code = fault.InvalidPackage
-			if fault.Of(err) == fault.StorageFull {
-				code = fault.StorageFull
-			}
-		} else {
-			var inspErr error
-			var inspected ipa.Details
-			inspected, cacheTrusted, inspErr = lib.InspectTrustedPortable(partial)
-			if inspErr == nil {
-				cdHash = inspected.CodeSign.CdHash
-			}
-			var hashErr error
-			blobSha256, size, hashErr = library.HashFile(partial)
-			if hashErr != nil {
-				err = hashErr
-				code = fault.Of(hashErr)
-			}
-		}
 	}
 	w.mu.Lock()
 	waiting = w.accountCtx == epoch && w.login.required
@@ -272,7 +283,11 @@ func (w *Workspace) download() bool {
 			}
 		}
 	}
-	_, ok := w.finishPublish(s.PublishDownload(context.WithoutCancel(ctx), scope, job.Id, partial, metadata, size, finalVersionId, cdHash, blobSha256, cacheTrusted), false, finish)
+	publishErr := s.PublishDownload(context.WithoutCancel(ctx), scope, job.Id, partial, metadata, size, finalVersionId, cdHash, blobSha256, cacheTrusted)
+	if publishErr == nil && dlInsp.Details != nil {
+		lib.CacheInspection(blobSha256, s.PackageFilePath(job.Id, blobSha256), *dlInsp.Details, dlInsp.VerifyStatus, dlInsp.VerifyFull)
+	}
+	_, ok := w.finishPublish(publishErr, false, finish)
 	return ok
 }
 
@@ -420,17 +435,26 @@ func (w *Workspace) prepareDownloadSinfs(owner string) func(context.Context, str
 				clear(recipes[i].Righ)
 			}
 		}()
-		for _, entry := range sinfs {
+		verifyIdx := 0
+		for i, entry := range sinfs {
+			if ipa.IsMainAppSinfPath(entry.Path) {
+				verifyIdx = i
+				break
+			}
+		}
+		for i, entry := range sinfs {
 			recipe, ok, extractErr := applekit.ExtractSinfRecipeFromKeys(entry.Raw, secret.User, fpKeys)
 			if extractErr != nil || !ok {
 				rawlog.Log("download sinf extract skipped matched=%t error=%s", ok, rawlog.Error(extractErr))
 				return nil, nil
 			}
-			verifyStatus, verifyErr := ipa.VerifyFairPlayKey(srcZipPath, entry.Path, recipe.InnerKey)
-			if verifyErr != nil || verifyStatus == ipa.FairPlayVerifyMismatch || verifyStatus == ipa.FairPlayVerifyUnavailable {
-				rawlog.Log("download sinf verify skipped status=%s error=%s", verifyStatus, rawlog.Error(verifyErr))
-				recipe.Clear()
-				return nil, nil
+			if i == verifyIdx {
+				verifyStatus, verifyErr := ipa.VerifyFairPlayKey(srcZipPath, entry.Path, recipe.InnerKey)
+				if verifyErr != nil || verifyStatus == ipa.FairPlayVerifyMismatch || verifyStatus == ipa.FairPlayVerifyUnavailable {
+					rawlog.Log("download sinf verify skipped status=%s error=%s", verifyStatus, rawlog.Error(verifyErr))
+					recipe.Clear()
+					return nil, nil
+				}
 			}
 			recipes = append(recipes, ipa.PortableSinfRecipe{
 				SinfPath:  entry.Path,

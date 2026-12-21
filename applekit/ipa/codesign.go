@@ -130,6 +130,58 @@ func applyProfileDetails(details *CodeSignDetails, profile parsedProfile, isAppS
 	}
 }
 
+type superBlobSlots struct {
+	primaryCd       []byte
+	altCd           []byte
+	cms             []byte
+	requirements    []byte
+	entitlements    []byte
+	derEntitlements []byte
+}
+
+func parseSuperBlob(blob []byte) (superBlobSlots, bool) {
+	if len(blob) < 12 || binary.BigEndian.Uint32(blob[:4]) != csMagicSuperBlob {
+		return superBlobSlots{}, false
+	}
+	totalLen := binary.BigEndian.Uint32(blob[4:8])
+	count := binary.BigEndian.Uint32(blob[8:12])
+	blobLen := uint64(len(blob))
+	if uint64(totalLen) > blobLen || count > maxSuperBlobSlots || 12+uint64(count)*8 > blobLen {
+		return superBlobSlots{}, false
+	}
+	var slots superBlobSlots
+	for i := range int(count) {
+		entry := blob[12+i*8 : 20+i*8]
+		slotType := binary.BigEndian.Uint32(entry[:4])
+		slotOffset := binary.BigEndian.Uint32(entry[4:8])
+		if uint64(slotOffset)+8 > blobLen {
+			return superBlobSlots{}, false
+		}
+		off := int(slotOffset)
+		subMagic := binary.BigEndian.Uint32(blob[off : off+4])
+		subLen := binary.BigEndian.Uint32(blob[off+4 : off+8])
+		if subLen < 8 || uint64(slotOffset)+uint64(subLen) > blobLen {
+			return superBlobSlots{}, false
+		}
+		sub := blob[off : off+int(subLen)]
+		switch {
+		case slotType == csSlotCodeDir && subMagic == csMagicCodeDir:
+			slots.primaryCd = sub
+		case slotType == csSlotAltCodeDir && subMagic == csMagicCodeDir:
+			slots.altCd = sub
+		case slotType == csSlotCmsSignature && subMagic == csMagicCmsWrapper:
+			slots.cms = sub[8:]
+		case slotType == csSlotRequirements:
+			slots.requirements = sub
+		case slotType == csSlotEntitlements:
+			slots.entitlements = sub
+		case slotType == csSlotDerEntitlements:
+			slots.derEntitlements = sub
+		}
+	}
+	return slots, true
+}
+
 func verifyCodeSignatureBlob(blob []byte, roots *x509.CertPool, hasCodeResources bool, profile parsedProfile, layout machoLayout, sliceOffset uint64, sampled map[uint32][]byte, infoPlistRaw, codeResourcesRaw []byte, now time.Time) (CodeSignDetails, *machoVerifyProbe) {
 	details := CodeSignDetails{
 		Status:                 CodeSignInvalid,
@@ -138,50 +190,11 @@ func verifyCodeSignatureBlob(blob []byte, roots *x509.CertPool, hasCodeResources
 		CryptId:                layout.cryptId,
 	}
 	applyProfileDetails(&details, profile, false, now)
-	if len(blob) < 12 || binary.BigEndian.Uint32(blob[:4]) != csMagicSuperBlob {
+	slots, ok := parseSuperBlob(blob)
+	if !ok || len(slots.primaryCd) == 0 {
 		return details, nil
 	}
-	totalLen := binary.BigEndian.Uint32(blob[4:8])
-	count := binary.BigEndian.Uint32(blob[8:12])
-	blobLen := uint64(len(blob))
-	if uint64(totalLen) > blobLen || count > maxSuperBlobSlots || 12+uint64(count)*8 > blobLen {
-		return details, nil
-	}
-	var primaryCd, altCd, cms []byte
-	var slotRequirements, slotEntitlements, slotDerEntitlements []byte
-	for i := range int(count) {
-		entry := blob[12+i*8 : 20+i*8]
-		slotType := binary.BigEndian.Uint32(entry[:4])
-		slotOffset := binary.BigEndian.Uint32(entry[4:8])
-		if uint64(slotOffset)+8 > blobLen {
-			return details, nil
-		}
-		off := int(slotOffset)
-		subMagic := binary.BigEndian.Uint32(blob[off : off+4])
-		subLen := binary.BigEndian.Uint32(blob[off+4 : off+8])
-		if subLen < 8 || uint64(slotOffset)+uint64(subLen) > blobLen {
-			return details, nil
-		}
-		sub := blob[off : off+int(subLen)]
-		switch {
-		case slotType == csSlotCodeDir && subMagic == csMagicCodeDir:
-			primaryCd = sub
-		case slotType == csSlotAltCodeDir && subMagic == csMagicCodeDir:
-			altCd = sub
-		case slotType == csSlotCmsSignature && subMagic == csMagicCmsWrapper:
-			cms = sub[8:]
-		case slotType == csSlotRequirements:
-			slotRequirements = sub
-		case slotType == csSlotEntitlements:
-			slotEntitlements = sub
-		case slotType == csSlotDerEntitlements:
-			slotDerEntitlements = sub
-		}
-	}
-	if len(primaryCd) == 0 {
-		return details, nil
-	}
-	parsedPrimary, ok := parseCodeDirectory(primaryCd)
+	parsedPrimary, ok := parseCodeDirectory(slots.primaryCd)
 	if !ok {
 		return details, nil
 	}
@@ -193,10 +206,10 @@ func verifyCodeSignatureBlob(blob []byte, roots *x509.CertPool, hasCodeResources
 	integrityCd := parsedPrimary
 	preCd := parsedPrimary
 
-	if len(cms) == 0 {
+	if len(slots.cms) == 0 {
 		details.Status = CodeSignSelfSigned
 	} else {
-		cmsInfo, err := verifyCmsSignature(cms, primaryCd, altCd, roots)
+		cmsInfo, err := verifyCmsSignature(slots.cms, slots.primaryCd, slots.altCd, roots)
 		details.Signer = cmsInfo.signer
 		details.Issuer = cmsInfo.issuer
 		if !cmsInfo.leafNotAfter.IsZero() {
@@ -209,7 +222,7 @@ func verifyCodeSignatureBlob(blob []byte, roots *x509.CertPool, hasCodeResources
 			return details, buildVerifyProbe(layout, sliceOffset, preCd, sampled)
 		}
 		if cmsInfo.altCdVerified {
-			if parsedAlt, ok := parseCodeDirectory(altCd); ok {
+			if parsedAlt, ok := parseCodeDirectory(slots.altCd); ok {
 				integrityCd = parsedAlt
 				details.CdHash = computeCdHash(parsedAlt)
 				if details.Identifier == "" {
@@ -238,10 +251,10 @@ func verifyCodeSignatureBlob(blob []byte, roots *x509.CertPool, hasCodeResources
 	probe := buildVerifyProbe(layout, sliceOffset, preCd, sampled)
 	details.Integrity = verifyCodeDirectoryIntegrity(integrityCd, layout, sampled, map[uint32][]byte{
 		1: infoPlistRaw,
-		2: slotRequirements,
+		2: slots.requirements,
 		3: codeResourcesRaw,
-		5: slotEntitlements,
-		7: slotDerEntitlements,
+		5: slots.entitlements,
+		7: slots.derEntitlements,
 	})
 	return details, probe
 }

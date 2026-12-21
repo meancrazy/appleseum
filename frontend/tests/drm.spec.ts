@@ -299,7 +299,7 @@ for (const width of [390, 1_280]) {
       .click()
 
     const dialog = page.getByRole('dialog', {
-      name: 'Приложения готовы к установке',
+      name: 'Приложения готовы',
       exact: true,
     })
     await expect(dialog).toBeVisible()

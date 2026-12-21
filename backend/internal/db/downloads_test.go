@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"appleseum/backend/internal/fault"
+	"appleseum/backend/internal/paging"
 	"appleseum/backend/internal/wire"
 
 	"github.com/hyperion-cs/appleseum/applekit/ipa"
@@ -257,5 +258,91 @@ func TestCacheHitAndCowBlobReplace(t *testing.T) {
 	jobMissing, _, _ := s.ClaimStoreDownload(ctx)
 	if err := s.PublishStoreCacheHit(ctx, Scope{Owner: "acc-a", Public: true}, jobMissing, CachedBlob{BlobSha256: normSha, Size: 13}, true); !errors.Is(err, fault.MissingPackage) {
 		t.Fatalf("expected fault.MissingPackage when blob vanished, got %v", err)
+	}
+}
+
+func TestSaveProgressOverlaysInMemoryAndSkipsRepeatedSqliteWrites(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, "packages"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	s, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	pkgId := NewId()
+	if _, err := s.conn.Exec(`
+INSERT INTO accounts(id) VALUES('acc');
+INSERT INTO sessions(id,scope,csrf) VALUES('local','local','csrf');
+INSERT INTO packages(id,account_id,app_id,name,created_at,source) VALUES(?,'acc',42,'Demo','2026-12-21T00:00:00Z','appstore');
+INSERT INTO downloads(package_id,session_id,status,received,total,speed) VALUES(?,'local','downloading',0,0,0);`, pkgId, pkgId); err != nil {
+		t.Fatal(err)
+	}
+
+	// First update persists status + total.
+	if err := s.SaveProgress(ctx, pkgId, Progress{Status: wire.Downloading, Received: 100, Total: 1_000, Speed: 10}); err != nil {
+		t.Fatal(err)
+	}
+	// Repeated downloading updates with unchanged total stay in memory.
+	if err := s.SaveProgress(ctx, pkgId, Progress{Status: wire.Downloading, Received: 500, Total: 1_000, Speed: 50}); err != nil {
+		t.Fatal(err)
+	}
+
+	var dbReceived int64
+	if err := s.conn.QueryRow("SELECT received FROM downloads WHERE package_id=?", pkgId).Scan(&dbReceived); err != nil {
+		t.Fatal(err)
+	}
+	if dbReceived != 100 {
+		t.Fatalf("expected SQLite received to stay at 100, got %d", dbReceived)
+	}
+
+	page, err := s.Library(ctx, Scope{Owner: "acc"}, Query{Sort: "createdAt", Page: paging.Page{Limit: 10}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(page.Items) != 1 || page.Items[0].Received != 500 || page.Items[0].Total != 1_000 || page.Items[0].Speed != 50 {
+		t.Fatalf("expected live progress overlay in Library(), got %+v", page.Items)
+	}
+
+	// Status transition to preparing persists to SQLite.
+	if err := s.SaveProgress(ctx, pkgId, Progress{Status: wire.Preparing, Received: 1_000, Total: 1_000, Speed: 0}); err != nil {
+		t.Fatal(err)
+	}
+	var dbStatus string
+	if err := s.conn.QueryRow("SELECT status FROM downloads WHERE package_id=?", pkgId).Scan(&dbStatus); err != nil {
+		t.Fatal(err)
+	}
+	if dbStatus != string(wire.Preparing) {
+		t.Fatalf("expected SQLite status=%q, got %q", wire.Preparing, dbStatus)
+	}
+
+	// Zero live total must not overwrite a known DB total/size.
+	if err := s.SaveProgress(ctx, pkgId, Progress{Status: wire.Downloading, Received: 200, Total: 0, Speed: 20}); err != nil {
+		t.Fatal(err)
+	}
+	page, err = s.Library(ctx, Scope{Owner: "acc"}, Query{Sort: "createdAt", Page: paging.Page{Limit: 10}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(page.Items) != 1 || page.Items[0].Total != 1_000 || page.Items[0].Size != 1_000 {
+		t.Fatalf("expected DB total/size 1000 preserved when live.Total==0, got %+v", page.Items)
+	}
+
+	// Late SaveProgress after FinishDownload sees RowsAffected==0 and leaves maps empty.
+	if err := s.FinishDownload(ctx, pkgId, wire.Failed, "download_failed"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SaveProgress(ctx, pkgId, Progress{Status: wire.Downloading, Received: 999, Total: 1_000, Speed: 1}); err != nil {
+		t.Fatal(err)
+	}
+	s.progressMu.Lock()
+	_, hasProg := s.progress[pkgId]
+	_, hasPers := s.persisted[pkgId]
+	s.progressMu.Unlock()
+	if hasProg || hasPers {
+		t.Fatalf("expected stale progress dropped after FinishDownload, got progress=%v persisted=%v", hasProg, hasPers)
 	}
 }

@@ -102,10 +102,11 @@ func (s *Service) inspectPackageDetails(row db.PackageDetailRow, auth DetailsAut
 		return wire.PackageDetails{}, fault.MissingPackage
 	}
 
-	inspected, err := ipa.InspectDetails(path)
+	bi, err := s.InspectBlob(row.BlobSha256, path)
 	if err != nil {
 		return wire.PackageDetails{}, fault.InvalidIpa
 	}
+	inspected := bi.Details
 
 	sinfState := wire.SinfAbsent
 	if len(inspected.Sinfs) > 0 {
@@ -132,7 +133,13 @@ func (s *Service) inspectPackageDetails(row db.PackageDetailRow, auth DetailsAut
 
 	var portableVerify wire.FairPlayVerifyStatus
 	if inspected.PortableManifest == ipa.PortableValid {
-		portableVerify = wire.FairPlayVerifyStatus(inspected.VerifyPortableRecipes(path))
+		if bi.VerifyFull {
+			portableVerify = wire.FairPlayVerifyStatus(bi.Verify)
+		} else {
+			computed := inspected.VerifyPortableRecipes(path)
+			portableVerify = wire.FairPlayVerifyStatus(computed)
+			s.CacheInspection(row.BlobSha256, path, inspected, computed, true)
+		}
 	}
 
 	platforms := inspected.Platforms

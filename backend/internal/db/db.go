@@ -20,10 +20,19 @@ import (
 type Db struct {
 	conn       *sql.DB
 	dir        string
-	terminalMu sync.Mutex
-	terminal   map[string]transferEnd
-	defStoreMu sync.RWMutex
-	defStore   string
+	terminalMu    sync.Mutex
+	terminal      map[string]transferEnd
+	progressMu    sync.Mutex // Always acquired before terminalMu when both are held.
+	progress      map[string]Progress
+	persisted     map[string]persistedProgress
+	progressEpoch uint64
+	defStoreMu    sync.RWMutex
+	defStore      string
+}
+
+type persistedProgress struct {
+	status wire.DownloadStatus
+	total  int64
 }
 
 type transferEnd struct {

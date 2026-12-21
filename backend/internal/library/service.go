@@ -20,7 +20,8 @@ type Service struct {
 	InspectPortable PortableInspector
 
 	// Exports read files while deletion waits; publication only adds new files.
-	files sync.RWMutex
+	files        sync.RWMutex
+	inspectCache inspectCacheStore
 
 	mu      sync.Mutex
 	running map[string]context.CancelFunc
@@ -29,11 +30,49 @@ type Service struct {
 	storage storageGuard
 }
 
-func (s *Service) InspectTrustedPortable(path string) (ipa.Details, bool, error) {
+// DownloadInspection holds the result of inspecting a newly downloaded IPA.
+type DownloadInspection struct {
+	Metadata     ipa.Metadata
+	CdHash       string
+	CacheTrusted bool
+	Details      *ipa.Details
+	VerifyStatus ipa.FairPlayVerifyStatus
+	VerifyFull   bool
+}
+
+// InspectDownloadPortable inspects a downloaded IPA once, verifying either only the main executable's
+// FairPlay recipe (for trusted App Store / Appleseum Store downloads) or every recipe.
+func (s *Service) InspectDownloadPortable(path string, mainOnly bool) (ipa.Details, ipa.FairPlayVerifyStatus, bool, error) {
 	if s.InspectPortable != nil {
-		return s.InspectPortable(path)
+		inspected, trusted, err := s.InspectPortable(path)
+		verify := ipa.FairPlayVerifyNone
+		if err == nil && trusted && inspected.CodeSign.CryptId != 0 && inspected.PortableManifest == ipa.PortableValid {
+			verify = ipa.FairPlayVerifyVerified
+		}
+		return inspected, verify, trusted, err
 	}
-	return InspectTrustedPortable(path)
+	return inspectTrustedPortable(path, mainOnly)
+}
+
+// InspectDownloadedFile inspects a downloaded IPA with fallback to basic metadata extraction
+// when full Mach-O inspection is unavailable.
+func (s *Service) InspectDownloadedFile(path string, mainOnly bool) (DownloadInspection, error) {
+	inspected, verifyStatus, trusted, inspErr := s.InspectDownloadPortable(path, mainOnly)
+	if inspErr != nil {
+		meta, metaErr := ipa.Inspect(path)
+		if metaErr != nil {
+			return DownloadInspection{}, metaErr
+		}
+		return DownloadInspection{Metadata: meta}, nil
+	}
+	return DownloadInspection{
+		Metadata:     inspected.Metadata,
+		CdHash:       inspected.CodeSign.CdHash,
+		CacheTrusted: trusted,
+		Details:      &inspected,
+		VerifyStatus: verifyStatus,
+		VerifyFull:   !mainOnly,
+	}, nil
 }
 
 func New(s *db.Db, fetchArtwork func(context.Context, string) ([]byte, error), report func(string, error), public bool) *Service {
@@ -104,7 +143,7 @@ func (s *Service) Delete(ctx context.Context, scope, hostingScope db.Scope, inpu
 	if err != nil {
 		return err
 	}
-	var ready, transfers []string
+	var ready, transfers, deletedBlobs []string
 	for _, entry := range entries {
 		switch {
 		case !scope.Owns(entry.Owner) && all:
@@ -112,6 +151,9 @@ func (s *Service) Delete(ctx context.Context, scope, hostingScope db.Scope, inpu
 			return fault.ReadOnly
 		case entry.Status == wire.Done:
 			ready = append(ready, entry.Id)
+			if entry.BlobSha256 != "" {
+				deletedBlobs = append(deletedBlobs, entry.BlobSha256)
+			}
 		default:
 			transfers = append(transfers, entry.Id)
 		}
@@ -130,6 +172,7 @@ func (s *Service) Delete(ctx context.Context, scope, hostingScope db.Scope, inpu
 	if err = s.db.DeletePackages(ctx, hostingScope, ready, stopHostings); err != nil {
 		return err
 	}
+	s.evictInspectCache(deletedBlobs...)
 	for _, id := range transfers {
 		if err = s.Cancel(ctx, scope, id); err != nil && !fault.Is(err, fault.ActionUnavailable) {
 			return err
